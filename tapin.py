@@ -15,8 +15,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -352,15 +354,101 @@ def is_open(session, env):
         return True  # unknown: a copy is the safe choice
 
 
-def run_agent(provider, profile, session, folder, prompt, timeout):
-    """One headless turn. Returns (session id, answer, answered by a copy). Adds no permissions."""
+def clean_env(profile="claude"):
+    """The environment for an app Tapin runs: not this chat's, and pointed at the right profile."""
     drop = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_HOST_SESSION_ID", "CODEX_SESSION_ID"}
     env = {k: v for k, v in os.environ.items() if k not in drop and k not in dict(SELF)}
+    if profile not in ("claude", "codex"):
+        env["CLAUDE_CONFIG_DIR"] = str(Path.home() / ("." + profile))
+    return env
+
+
+# --- usage --------------------------------------------------------------------
+
+def claude_usage(profile):
+    """Claude Code answers /usage itself: no model is called and nothing is spent."""
+    done = subprocess.run([program("claude"), "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
+                          cwd=tempfile.gettempdir(), env=clean_env(profile), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45)
+    text = str(json.loads(done.stdout).get("result"))
+    found = {}
+    for name, scope, used, resets in re.findall(
+            r"Current (session|week)(?: \(([^)]*)\))?: (\d+)% used(?: \u00b7 resets ([^\n]*))?", text):
+        key = "five_hour" if name == "session" else "week" if scope in ("", "all models") else "week_" + scope.lower()
+        found[key] = {"used": int(used), "resets": resets}
+    return found or {"error": "no plan usage: signed out, or using an API key"}
+
+
+def codex_usage(profile):
+    lines = [{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "tapin", "version": "0"}}},
+             {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}]
+    child = subprocess.Popen([program("codex"), "app-server"], cwd=tempfile.gettempdir(), env=clean_env(),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    stop = threading.Timer(30, child.kill)
+    stop.start()
+    try:
+        child.stdin.write("".join(json.dumps(line) + "\n" for line in lines).encode())
+        child.stdin.flush()
+        for line in child.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == 2:
+                break
+        else:
+            return {"error": "no reply"}
+    finally:
+        stop.cancel()
+        child.kill()
+        child.wait()
+    limits, found = (reply.get("result") or {}).get("rateLimits") or {}, {}
+    for window in (limits.get("primary"), limits.get("secondary")):
+        if window:
+            minutes = window.get("windowDurationMins")
+            key = {300: "five_hour", 10080: "week"}.get(minutes, "%s_minutes" % minutes)
+            resets = datetime.fromtimestamp(window["resetsAt"]).strftime("%b %d, %H:%M") if window.get("resetsAt") else ""
+            found[key] = {"used": round(window["usedPercent"]), "resets": resets}
+    return found or {"error": str(reply.get("error") or "no limits reported")[:160]}
+
+
+def usage():
+    """Every signed-in account, most room first. Room is what is left of its tightest window."""
+    home, seen, profiles = Path.home(), set(), []
+    for path in sorted(home.glob(".claude*/projects")):
+        if path.resolve() not in seen:
+            seen.add(path.resolve())
+            profiles.append((claude_usage, path.parent.name[1:]))
+    if (home / ".codex").is_dir():
+        profiles.append((codex_usage, "codex"))
+
+    def check(item):
+        try:
+            found = item[0](item[1])
+        except (Exception, SystemExit) as error:  # one broken account must not hide the others
+            found = {"error": str(error)[:160] or type(error).__name__}
+        windows = [found[key]["used"] for key in ("five_hour", "week") if key in found]
+        return dict({"account": item[1], "room": 100 - max(windows) if windows else None}, **found)
+
+    with ThreadPoolExecutor(8) as pool:
+        return sorted(pool.map(check, profiles), key=lambda a: (a["room"] is None, -(a["room"] or 0), a["account"]))
+
+
+def cmd_usage():
+    accounts = usage()
+    if not sys.stdout.isatty():
+        return show(accounts=accounts)
+    print("%-14s %5s  %-34s %s" % ("ACCOUNT", "ROOM", "5 HOURS", "WEEK"))
+    for a in accounts:
+        cells = ["%3d%% used, resets %s" % (a[k]["used"], a[k]["resets"].split(" (")[0]) if k in a else "-"
+                 for k in ("five_hour", "week")]
+        print("%-14s %5s  %-34s %s" % (a["account"], "-" if a["room"] is None else "%d%%" % a["room"],
+                                       cells[0], a["error"].encode("ascii", "replace").decode()[:60] if "error" in a else cells[1]))
+
+
+def run_agent(provider, profile, session, folder, prompt, timeout):
+    """One headless turn. Returns (session id, answer, answered by a copy). Adds no permissions."""
+    env = clean_env(profile)
     env[DEPTH] = str(int(os.environ.get(DEPTH) or 0) + 1)
     copy = False
     if provider == "claude":
-        if profile != "claude":
-            env["CLAUDE_CONFIG_DIR"] = str(Path.home() / ("." + profile))
         command = [program("claude"), "-p", "--output-format", "json"]
         if session:
             copy = is_open(session, env)
@@ -408,9 +496,11 @@ def cmd_ask(args, project, folders):
         die("give either a THREAD to wake or --new claude|codex")
     sender = myself()
     if args.new:
+        if args.new == "best":
+            args.new = next((a["account"] for a in usage() if a["room"]), None) or die("no account has room left")
         provider, profile, session, folder = args.new.split("-")[0], args.new, None, project or os.getcwd()
         if provider not in ("claude", "codex") or not (Path.home() / ("." + profile)).is_dir():
-            die("--new takes claude, codex or the name of another Claude Code profile, such as claude-work")
+            die("--new takes claude, codex, best or the name of another Claude Code profile, such as claude-work")
     else:
         path = resolve(args.thread, project, folders)
         if args.thread == sender:
@@ -614,7 +704,7 @@ def main():
     sub = command("ask", cmd_ask, "wake a thread, or start one, with a message from stdin; prints its answer",
                   limit=False)
     sub.add_argument("thread", nargs="?")
-    sub.add_argument("--new", metavar="claude|codex", help="start a new thread in the project instead")
+    sub.add_argument("--new", metavar="claude|codex|best", help="start a new thread; best picks the account with most room")
     sub.add_argument("--timeout", type=position, default=900, help="seconds to wait (default 900)")
     for name, text in (("steer", "reach a working thread after its current step; wakes it if idle"),
                        ("queue", "reach a working thread when its turn ends; wakes it if idle")):
@@ -636,12 +726,15 @@ def main():
     command("status", cmd_status, "states of sent and received messages").add_argument(
         "--as", dest="me", help="default: the calling agent's thread")
 
+    commands.add_parser("usage", help="5-hour and weekly usage of every account, most room first; spends nothing")
     commands.add_parser("setup", help="add the hook that steer, queue and reminders need to your apps' settings")
     commands.add_parser("hook", help="for app hooks: report unread messages for the calling thread")
 
     args = parser.parse_args()
     if args.command == "hook":
         return cmd_hook()
+    if args.command == "usage":
+        return cmd_usage()
     if args.command == "setup":
         return cmd_setup()
     for name in ("sender", "me"):

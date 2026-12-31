@@ -415,6 +415,27 @@ class Tapin(unittest.TestCase):
         self.assertEqual([m["body"] for m in json.loads(shown.stdout)["messages"]], ["now"])
         self.assertIn("1 unread", self.hook("Stop", A)["reason"])
 
+    def test_usage_ranks_accounts_and_best_picks_the_roomiest(self):
+        self.fake("claude", """
+used = 90 if 'w2' in os.environ.get('CLAUDE_CONFIG_DIR', '') else 20
+if args[:2] == ['-p', '/usage']:
+    print(json.dumps(dict(result='Current session: 5%% used \\u00b7 resets 1am (X)\\nCurrent week (all models): %d%% used'
+                                 ' \\u00b7 resets 8pm (X)\\nCurrent week (Big): 99%% used' % used)))
+else:
+    print(json.dumps(dict(type='result', result='picked', session_id='s')))""")
+        path = self.home / "bin/codex"
+        path.write_text("#!%s\nimport sys, json\nfor line in sys.stdin:\n    if json.loads(line).get('id') == 2:\n"
+                        "        print(json.dumps(dict(id=2, result=dict(rateLimits=dict(primary=dict(usedPercent=42, "
+                        "windowDurationMins=10080, resetsAt=1799199525), secondary=None)))), flush=True)\n" % sys.executable)
+        path.chmod(0o755)
+        accounts = self.ask("usage")[0]["accounts"]
+        self.assertEqual([(a["account"], a["room"]) for a in accounts], [("claude", 80), ("codex", 58), ("claude-w2", 10)])
+        self.assertEqual((accounts[0]["five_hour"]["used"], accounts[0]["week_big"]["used"]), (5, 99))
+        self.assertTrue(self.ask("ask", "--new", "best")[0]["thread"].startswith("claude/claude:"))
+        self.fake("claude", "print(json.dumps(dict(result='Not signed in')))")
+        self.assertEqual([a["account"] for a in self.ask("usage")[0]["accounts"] if a["room"] is None], ["claude", "claude-w2"])
+        self.assertIn("signed out", self.ask("usage")[0]["accounts"][-1]["error"])
+
     def test_setup_keeps_existing_settings_and_runs_once(self):
         mine = {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
         settings = self.home / ".claude/settings.json"
