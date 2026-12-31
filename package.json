@@ -1,0 +1,12 @@
+{
+  "name": "tapin",
+  "version": "0.2.0",
+  "description": "Let any Claude Code or Codex chat wake another one, ask it something and get the answer.",
+  "bin": { "tapin": "tapin.py" },
+  "files": ["tapin.py", "SECURITY.md"],
+  "os": ["darwin", "linux"],
+  "keywords": ["claude-code", "codex", "ai-agents", "multi-agent", "agent-communication"],
+  "homepage": "https://github.com/TanmayG12/tapin",
+  "repository": { "type": "git", "url": "git+https://github.com/TanmayG12/tapin.git" },
+  "license": "MIT"
+}
