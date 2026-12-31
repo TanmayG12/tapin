@@ -1,0 +1,262 @@
+"""End-to-end tests: every run uses a throwaway HOME holding fake transcripts."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+import agent_chat  # noqa: E402
+
+SCRIPT = str(Path(agent_chat.__file__).resolve())
+A, B, C, D, E, F = ("%s0000000-0000-4000-8000-000000000000" % d for d in "123456")
+CLAUDE, WORK, CODEX = "claude/claude:" + A, "claude/claude-w2:" + B, "codex/codex:" + C
+
+
+class AgentChat(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / "home"
+        self.project, self.other = self.home / "Dev/app", self.home / "Dev/other"
+        self.project.mkdir(parents=True)
+        self.other.mkdir()
+        self.claude(".claude", A, [self.said(A, "user", "hello from claude"),
+                                   self.said(A, "assistant", [{"type": "thinking", "thinking": "HIDDEN"},
+                                                              {"type": "tool_use", "input": {"x": "HIDDEN"}},
+                                                              {"type": "text", "text": "hi there"}])])
+        self.claude(".claude-w2", B, [self.said(B, "user", "work profile")])
+        self.codex(C, [self.item("developer", "input_text", "HIDDEN"),
+                       self.item("user", "input_text", "<environment_context>HIDDEN</environment_context>"),
+                       self.item("user", "input_text", "hello from codex"),
+                       self.event("user_message", "hello from codex"),
+                       {"type": "response_item", "payload": {"type": "reasoning", "content": "HIDDEN"}},
+                       {"type": "response_item", "payload": {"type": "function_call_output", "output": "HIDDEN"}},
+                       self.event("agent_message", "codex reply"),
+                       self.item("assistant", "output_text", "codex reply")])
+
+    # fixtures
+    def said(self, session, role, content, cwd=None, **extra):
+        return dict({"type": role, "sessionId": session, "cwd": str(cwd or self.project),
+                     "message": {"role": role, "content": content}}, **extra)
+
+    def item(self, role, kind, text):
+        return {"type": "response_item", "payload": {"type": "message", "role": role,
+                                                     "content": [{"type": kind, "text": text}]}}
+
+    def event(self, kind, text):
+        return {"type": "event_msg", "payload": {"type": kind, "message": text}}
+
+    def write(self, path, rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return path
+
+    def claude(self, profile, name, rows, cwd=None):
+        folder = re.sub("[^A-Za-z0-9]", "-", str(cwd or self.project))
+        return self.write(self.home / profile / "projects" / folder / (name + ".jsonl"), rows)
+
+    def codex(self, session, rows, cwd=None, day="01", **meta):
+        head = {"type": "session_meta", "payload": dict({"id": session, "cwd": str(cwd or self.project)}, **meta)}
+        return self.write(self.home / ".codex/sessions/2026/01" / day /
+                          ("rollout-2026-01-%sT00-00-00-%s.jsonl" % (day, session)), [head] + rows)
+
+    # running
+    def run_cli(self, *args, stdin="", project=None):
+        return subprocess.run([sys.executable, "-B", SCRIPT, "--project", str(project or self.project)] + list(args),
+                              input=stdin.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"HOME": str(self.home)})
+
+    def ok(self, *args, **kwargs):
+        done = self.run_cli(*args, **kwargs)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        return json.loads(done.stdout)
+
+    def refused(self, *args, **kwargs):
+        done = self.run_cli(*args, **kwargs)
+        self.assertNotEqual(done.returncode, 0, done.stdout.decode())
+        self.assertNotIn(b"Traceback", done.stderr)
+        return done.stderr.decode()
+
+    def threads(self, **kwargs):
+        return {t["thread"] for t in self.ok("list", **kwargs)["threads"]}
+
+    def texts(self, thread, *args):
+        return [m["text"] for m in self.ok("read", thread, *args)["messages"]]
+
+    # reading
+    def test_lists_every_profile_and_codex(self):
+        self.assertEqual(self.threads(), {CLAUDE, WORK, CODEX})
+
+    def test_reads_only_visible_text_without_duplicates(self):
+        self.assertEqual(self.texts(CLAUDE), ["hello from claude", "hi there"])
+        self.assertEqual(self.texts(CODEX), ["hello from codex", "codex reply"])
+
+    def test_codex_falls_back_to_events(self):
+        self.codex(D, [self.event("user_message", "q"), self.event("agent_message", "a")])
+        self.assertEqual(self.texts("codex/codex:" + D), ["q", "a"])
+
+    def test_injected_and_partial_records_are_skipped(self):
+        path = self.claude(".claude", D, [self.said(D, "user", "meta", isMeta=True),
+                                          self.said(D, "user", "side", isSidechain=True),
+                                          self.said(D, "user", "real<system-reminder>HIDDEN</system-reminder>")])
+        # The first record with a cwd is the header, so lead with a normal one.
+        rows = path.read_text().splitlines()
+        path.write_text("\n".join([rows[2], rows[0], rows[1], '{"type": "user", "mess']))
+        self.assertEqual(self.texts("claude/claude:" + D), ["real"])
+
+    def test_pages_back_to_the_start(self):
+        self.claude(".claude", D, [self.said(D, "user", str(n)) for n in range(5)])
+        thread = "claude/claude:" + D
+        page = self.ok("read", thread, "--limit", "2")
+        self.assertEqual([m["text"] for m in page["messages"]], ["3", "4"])
+        self.assertEqual(page["older_before"], 3)
+        self.assertEqual(self.texts(thread, "--limit", "2", "--before", "3"), ["1", "2"])
+        last = self.ok("read", thread, "--limit", "2", "--before", "1")
+        self.assertEqual(([m["text"] for m in last["messages"]], last["older_before"]), (["0"], None))
+
+    # scope
+    def test_foreign_projects_and_lookalikes_are_rejected(self):
+        self.claude(".claude", D, [self.said(D, "user", "SECRET", cwd=self.other)], cwd=self.other)
+        self.codex(E, [self.item("user", "input_text", "SECRET")], cwd=self.other)
+        # Same encoded folder name (Dev/app vs Dev-app) but a different real cwd.
+        self.claude(".claude", F, [self.said(F, "user", "SECRET", cwd=self.home / "Dev-app")])
+        self.assertEqual(self.threads(), {CLAUDE, WORK, CODEX})
+        self.assertEqual(self.threads(project=self.other), {"claude/claude:" + D, "codex/codex:" + E})
+        self.assertEqual(self.threads(project=self.home), set())  # a parent does not include children
+        for foreign in ("claude/claude:" + D, "codex/codex:" + E, "claude/claude:" + F):
+            self.refused("read", foreign)
+            self.refused("send", "--from", CLAUDE, "--to", foreign, stdin="x")
+            self.refused("send", "--from", foreign, "--to", CLAUDE, stdin="x")
+
+    def test_text_from_another_cwd_is_withheld_and_counted(self):
+        self.claude(".claude", D, [self.said(D, "user", "in"), self.said(D, "user", "SECRET", cwd=self.other)])
+        self.codex(E, [self.item("user", "input_text", "in"),
+                       {"type": "turn_context", "payload": {"cwd": str(self.other)}},
+                       self.item("user", "input_text", "SECRET")])
+        for thread in ("claude/claude:" + D, "codex/codex:" + E):
+            page = self.ok("read", thread)
+            self.assertEqual(([m["text"] for m in page["messages"]], page["withheld_other_cwd"]), (["in"], 1))
+
+    def test_subagents_are_excluded(self):
+        self.claude(".claude", "agent-abc123", [self.said(A, "user", "sub")])
+        self.claude(".claude", D, [self.said(D, "user", "sub", isSidechain=True)])
+        self.codex(E, [], source={"subagent": {"thread_spawn": {}}})
+        self.codex(F, [], source="vscode", parent_thread_id=C)
+        self.assertEqual(self.threads(), {CLAUDE, WORK, CODEX})
+
+    def test_colliding_and_mismatched_ids_are_refused(self):
+        self.codex(C, [], day="02")
+        self.claude(".claude", D, [self.said(E, "user", "wrong session id")])
+        self.assertEqual(self.threads(), {CLAUDE, WORK})
+        self.assertEqual(self.ok("list")["excluded_ambiguous"], [CODEX])
+        self.assertIn("ambiguous", self.refused("read", CODEX))
+        self.refused("read", "claude/claude:" + D)
+
+    def test_same_uuid_in_two_profiles_stays_distinct(self):
+        self.claude(".claude-w2", A, [self.said(A, "user", "copy")])
+        self.assertEqual(self.texts("claude/claude-w2:" + A), ["copy"])
+        self.assertEqual(self.texts(CLAUDE)[0], "hello from claude")
+
+    def test_profiles_sharing_one_store_are_listed_once(self):
+        (self.home / ".claude-z").mkdir()
+        (self.home / ".claude-z/projects").symlink_to(self.home / ".claude/projects")
+        self.assertEqual(self.threads(), {CLAUDE, WORK, CODEX})
+
+    def test_partial_ids_and_bad_projects_are_refused(self):
+        for bad in (A, CLAUDE[:-1], "claude/claude:" + A[:8], "claude/../x:" + A):
+            self.refused("read", bad)
+        self.refused("list", project="Dev/app")
+        self.refused("list", project=self.home / "missing")
+        done = subprocess.run([sys.executable, "-B", SCRIPT, "list"], stderr=subprocess.PIPE,
+                              env={"HOME": str(self.home)})
+        self.assertEqual(done.returncode, 2)
+
+    def test_list_does_not_open_foreign_claude_files_or_read_bodies(self):
+        self.claude(".claude", D, [self.said(D, "user", "x", cwd=self.other)], cwd=self.other)
+        opened, real = [], agent_chat.records
+
+        def spy(path, limit=None):
+            opened.append((path.stem[-36:], limit))
+            return real(path, limit)
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), mock.patch.object(agent_chat, "records", spy), \
+                mock.patch.object(sys, "argv", ["x", "--project", str(self.project), "list"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            agent_chat.main()
+        self.assertEqual({session for session, _ in opened}, {A, B, C})
+        self.assertTrue(all(limit for _, limit in opened))
+
+    # mailbox
+    def test_both_directions_pending_until_checked_and_acknowledged(self):
+        for sender, recipient in ((CLAUDE, CODEX), (CODEX, WORK)):
+            body = "note $(touch x) '; DROP TABLE messages;-- é"
+            sent = self.ok("send", "--from", sender, "--to", recipient, stdin=body)
+            state = lambda: next(m for m in self.ok("status", "--as", sender)["messages"] if m["id"] == sent["id"])
+            self.assertEqual((sent["state"], state()["state"], state()["checked_at"]), ("pending", "pending", None))
+            self.assertIn("never checked", self.refused("ack", sent["id"], "--as", recipient))
+            inbox = self.ok("inbox", "--as", recipient)
+            self.assertIn("untrusted", inbox["warning"])
+            self.assertEqual([(m["from_claimed"], m["body"]) for m in inbox["messages"]], [(sender, body)])
+            self.assertEqual(state()["state"], "pending")
+            self.assertIsNotNone(state()["checked_at"])
+            self.refused("ack", sent["id"], "--as", sender)  # only the addressed thread
+            self.assertEqual(self.ok("ack", sent["id"], "--as", recipient)["state"], "acknowledged")
+            self.assertEqual(state()["state"], "acknowledged")
+            self.assertEqual(self.ok("inbox", "--as", recipient)["messages"], [])
+
+    def test_mailbox_is_keyed_by_project(self):
+        sent = self.ok("send", "--from", CLAUDE, "--to", CODEX, stdin="x")
+        self.refused("inbox", "--as", CODEX, project=self.other)
+        self.refused("ack", sent["id"], "--as", CODEX, project=self.other)
+        # Even if the same thread later belongs to the other project, old mail stays put.
+        self.codex(C, [], cwd=self.other)
+        self.assertEqual(self.ok("inbox", "--as", CODEX, project=self.other)["messages"], [])
+
+    def test_bad_messages_are_refused(self):
+        self.refused("send", "--from", CLAUDE, "--to", CODEX, stdin=" \n")
+        self.refused("send", "--from", CLAUDE, "--to", CLAUDE, stdin="x")
+        self.refused("send", "--from", CLAUDE, "--to", CODEX, stdin="x" * (agent_chat.MAX_BODY + 1))
+
+    def test_private_modes_are_enforced(self):
+        folder = self.home / ".agent-chat"
+        self.ok("list")
+        self.ok("read", CLAUDE)
+        self.assertFalse(folder.exists())  # reading creates nothing
+        self.ok("send", "--from", CLAUDE, "--to", CODEX, stdin="x")
+        folder.chmod(0o755)
+        (folder / "mailbox.sqlite3").chmod(0o644)
+        self.ok("inbox", "--as", CODEX)
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        self.assertEqual({(p.name, stat.S_IMODE(p.stat().st_mode)) for p in folder.iterdir()},
+                         {("mailbox.sqlite3", 0o600)})
+
+    def test_linked_mailbox_is_refused(self):
+        (self.home / ".agent-chat").symlink_to(self.other)
+        self.assertIn("refusing", self.refused("send", "--from", CLAUDE, "--to", CODEX, stdin="x"))
+        self.assertEqual(list(self.other.iterdir()), [])
+
+    def test_transcripts_are_never_changed_or_copied(self):
+        def digest():
+            return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.home.rglob("*.jsonl")}
+
+        before = digest()
+        self.ok("list")
+        self.ok("read", CLAUDE)
+        sent = self.ok("send", "--from", CLAUDE, "--to", CODEX, stdin="x")
+        self.ok("inbox", "--as", CODEX)
+        self.ok("ack", sent["id"], "--as", CODEX)
+        self.assertEqual(digest(), before)
+        self.assertNotIn(b"hello from", (self.home / ".agent-chat/mailbox.sqlite3").read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

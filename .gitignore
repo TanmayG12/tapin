@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local credentials and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+auth.json
+.credentials.json
+credentials*.json
+secrets*.json
+
+# Agent transcripts and profile folders. These hold private conversations.
+# The tests build made-up transcripts in a temporary HOME, so nothing here
+# needs to be committed. Lift a rule only for a file you wrote by hand.
+.claude*/
+.codex/
+*.jsonl
+
+# Mailbox
+.agent-chat/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite
+*.db
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
