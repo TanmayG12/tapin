@@ -1,4 +1,4 @@
-# Contributing to Agent Super Bridge
+# Contributing to Tapin
 
 Thanks for helping. Small, focused changes are the easiest to review. For a new feature or a change to project scope, privacy or stored data, please open an issue first so we can agree on the approach.
 
@@ -26,14 +26,14 @@ Include:
 
 ## Make a change
 
-1. Fork [TanmayG12/agent-super-bridge](https://github.com/TanmayG12/agent-super-bridge) on GitHub.
+1. Fork [TanmayG12/tapin](https://github.com/TanmayG12/tapin) on GitHub.
 2. Clone your fork and create a branch:
 
    ```sh
    GITHUB_USER="your-username"
    BRANCH="fix-short-description"
-   git clone "https://github.com/$GITHUB_USER/agent-super-bridge.git"
-   cd agent-super-bridge
+   git clone "https://github.com/$GITHUB_USER/tapin.git"
+   cd tapin
    git switch -c "$BRANCH"
    ```
 
@@ -47,7 +47,7 @@ Include:
 5. Review your changes with `git status` and `git diff`, then stage only the files you meant to change. For example:
 
    ```sh
-   git add agent_chat.py test_agent_chat.py
+   git add tapin.py test_tapin.py
    git diff --staged
    git commit -m "Describe the change"
    git push -u origin "$BRANCH"
@@ -57,7 +57,7 @@ Include:
 
 ## Test with fake data
 
-The code is in `agent_chat.py` and the tests are in `test_agent_chat.py`. There is nothing to install.
+The code is in `tapin.py` and the tests are in `test_tapin.py`. There is nothing to install.
 
 Each test creates a temporary home folder with made-up transcripts, then deletes it. Use the existing helpers:
 

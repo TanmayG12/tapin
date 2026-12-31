@@ -33,7 +33,7 @@ Privacy first:
 
 **How to reproduce**
 
-A made-up transcript that triggers the problem is ideal. `test_agent_chat.py` shows how to build one.
+A made-up transcript that triggers the problem is ideal. `test_tapin.py` shows how to build one.
 
 **Environment**
 

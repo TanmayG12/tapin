@@ -14,14 +14,14 @@ from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
-import agent_chat  # noqa: E402
+import tapin  # noqa: E402
 
-SCRIPT = str(Path(agent_chat.__file__).resolve())
+SCRIPT = str(Path(tapin.__file__).resolve())
 A, B, C, D, E, F = ("%s0000000-0000-4000-8000-000000000000" % d for d in "123456")
 CLAUDE, WORK, CODEX = "claude/claude:" + A, "claude/claude-w2:" + B, "codex/codex:" + C
 
 
-class AgentChat(unittest.TestCase):
+class Tapin(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -176,22 +176,22 @@ class AgentChat(unittest.TestCase):
             self.refused("read", bad)
         self.refused("list", project="Dev/app")
         self.refused("list", project=self.home / "missing")
-        done = subprocess.run([sys.executable, "-B", SCRIPT, "list"], stderr=subprocess.PIPE,
-                              env={"HOME": str(self.home)})
-        self.assertEqual(done.returncode, 2)
+        both = subprocess.run([sys.executable, "-B", SCRIPT, "--all-projects", "--project", str(self.project), "list"],
+                              stderr=subprocess.PIPE, env={"HOME": str(self.home)})
+        self.assertEqual(both.returncode, 2)
 
     def test_list_does_not_open_foreign_claude_files_or_read_bodies(self):
         self.claude(".claude", D, [self.said(D, "user", "x", cwd=self.other)], cwd=self.other)
-        opened, real = [], agent_chat.records
+        opened, real = [], tapin.records
 
         def spy(path, limit=None):
             opened.append((path.stem[-36:], limit))
             return real(path, limit)
 
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), mock.patch.object(agent_chat, "records", spy), \
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), mock.patch.object(tapin, "records", spy), \
                 mock.patch.object(sys, "argv", ["x", "--project", str(self.project), "list"]), \
                 contextlib.redirect_stdout(io.StringIO()):
-            agent_chat.main()
+            tapin.main()
         self.assertEqual({session for session, _ in opened}, {A, B, C})
         self.assertTrue(all(limit for _, limit in opened))
 
@@ -224,7 +224,7 @@ class AgentChat(unittest.TestCase):
     def test_bad_messages_are_refused(self):
         self.refused("send", "--from", CLAUDE, "--to", CODEX, stdin=" \n")
         self.refused("send", "--from", CLAUDE, "--to", CLAUDE, stdin="x")
-        self.refused("send", "--from", CLAUDE, "--to", CODEX, stdin="x" * (agent_chat.MAX_BODY + 1))
+        self.refused("send", "--from", CLAUDE, "--to", CODEX, stdin="x" * (tapin.MAX_BODY + 1))
 
     def test_private_modes_are_enforced(self):
         folder = self.home / ".agent-chat"
@@ -291,6 +291,104 @@ class AgentChat(unittest.TestCase):
         self.assertIsNone(self.hook("PreToolUse", C))
         self.assertIsNone(self.hook("Stop", "%"))
         self.assertIsNotNone(self.hook("Stop", C))
+
+    # search, ask
+    def fake(self, name, body):
+        """A stand-in for the claude or codex command that logs how it was called."""
+        path = self.home / "bin" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("#!%s\nimport json, os, sys\nargs = sys.argv[1:]\n"
+                        "if args[:1] == ['agents']:\n    print(os.environ.get('OPEN', '[]')); sys.exit()\n"
+                        "said = sys.stdin.read()\n"
+                        "open(os.environ['HOME'] + '/call.json', 'w').write(json.dumps("
+                        "dict(args=args, said=said, cwd=os.getcwd(), env=dict(os.environ))))\n%s\n" % (sys.executable, body))
+        path.chmod(0o755)
+
+    def fakes(self):
+        self.fake("claude", "print(json.dumps(dict(type='result', result='claude says hi', session_id=%r)))" % A)
+        self.fake("codex", "print(json.dumps(dict(type='thread.started', thread_id=%r)))\n"
+                           "print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', "
+                           "text='codex says hi'))))" % C)
+
+    def ask(self, *args, code=0, stdin="please review", **env):
+        done = subprocess.run([sys.executable, "-B", SCRIPT] + list(args), input=stdin.encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, cwd=str(self.project),
+                              env=dict({"HOME": str(self.home), "PATH": str(self.home / "bin")}, **env))
+        self.assertEqual(done.returncode, code, done.stderr.decode())
+        call = self.home / "call.json"
+        return (json.loads(done.stdout) if not code else done.stderr.decode(),
+                json.loads(call.read_text()) if call.exists() else None)
+
+    def age(self):
+        for path in self.home.glob(".c*/**/*.jsonl"):
+            os.utime(str(path), (1, 1))
+
+    def test_ask_wakes_a_thread_and_returns_its_answer(self):
+        self.fakes()
+        self.age()
+        result, call = self.ask("ask", CODEX, CLAUDE_CODE_SESSION_ID=A)
+        self.assertEqual((result["answer"], result["thread"]), ("codex says hi", CODEX))
+        self.assertEqual(call["args"], ["exec", "resume", "--skip-git-repo-check", "--json", C, "-"])
+        self.assertEqual(call["cwd"], str(self.project))
+        self.assertIn("please review", call["said"])
+        self.assertIn(CLAUDE, call["said"])
+        self.assertIn("The user did not write it", call["said"])
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID", call["env"])
+        result, call = self.ask("ask", "claude/claude-w2:" + B, CODEX_THREAD_ID=C)
+        self.assertEqual((result["answer"], result["answered_by_copy"]), ("claude says hi", False))
+        self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.home / ".claude-w2"))
+        self.assertFalse([a for a in call["args"] if "dangerous" in a or "permission" in a])
+
+    def test_ask_copies_a_claude_thread_that_is_open(self):
+        self.fakes()
+        self.age()
+        result, call = self.ask("ask", CLAUDE, OPEN=json.dumps([{"sessionId": A, "pid": 7}]))
+        self.assertIn("--fork-session", call["args"])
+        self.assertTrue(result["answered_by_copy"])
+
+    def test_ask_new_starts_a_thread_in_the_project(self):
+        self.fakes()
+        for provider, first in (("codex", ["exec", "--json", "-"]), ("claude", ["-p", "--output-format", "json"])):
+            result, call = self.ask("ask", "--new", provider)
+            self.assertEqual((call["args"], call["cwd"]), (first, str(self.project)))
+            self.assertIn(provider, result["answer"])
+
+    def test_ask_refuses_busy_threads_itself_chains_and_floods(self):
+        self.fakes()
+        self.claude(".claude", A, [self.said(A, "user", "still working")])
+        self.assertIn("middle of a turn", self.ask("ask", CLAUDE, code=1)[0])
+        self.codex(C, [self.event("task_started", ""), self.event("task_complete", ""), self.event("task_started", "")])
+        self.assertIn("middle of a turn", self.ask("ask", CODEX, code=1)[0])
+        self.age()
+        self.assertIn("your own", self.ask("ask", CODEX, code=1, CODEX_THREAD_ID=C)[0])
+        self.assertIn("chain", self.ask("ask", CODEX, code=1, TAPIN_DEPTH="2")[0])
+        self.assertIn("either", self.ask("ask", code=1)[0])
+        self.assertFalse((self.home / "call.json").exists())
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), contextlib.closing(tapin.mailbox()) as db, db:
+            db.executemany("INSERT INTO asks VALUES (?,?,?,?)", [(str(n), "x", 9e9, 9e9) for n in range(20)])
+        self.assertIn("limit", self.ask("ask", CODEX, code=1)[0])
+
+    def test_ask_reports_failure_and_timeout(self):
+        self.age()
+        self.fake("codex", "print('boom', file=sys.stderr); sys.exit(3)")
+        self.assertIn("boom", self.ask("ask", CODEX, code=1)[0])
+        self.fake("codex", "import time; time.sleep(30)")
+        self.assertIn("no answer within 1", self.ask("ask", CODEX, "--timeout", "1", code=1)[0])
+        self.fakes()  # a failed ask does not leave the thread locked
+        self.assertEqual(self.ask("ask", CODEX)[0]["answer"], "codex says hi")
+
+    def test_search_finds_visible_text_only(self):
+        found = self.ask("search", "codex HELLO")[0]["threads"]
+        self.assertEqual([(t["thread"], t["matches"], t["about"]) for t in found], [(CODEX, 1, "hello from codex")])
+        self.assertEqual(self.ask("search", "HIDDEN")[0]["threads"], [])
+
+    def test_all_projects_reaches_other_folders(self):
+        self.claude(".claude", D, [self.said(D, "user", "elsewhere entirely", cwd=self.other)], cwd=self.other)
+        there = "claude/claude:" + D
+        self.assertEqual(self.ask("search", "elsewhere")[0]["threads"], [])
+        self.assertEqual(self.ask("--all-projects", "search", "elsewhere")[0]["threads"][0]["thread"], there)
+        self.ask("--all-projects", "send", "--to", there, CODEX_THREAD_ID=C)  # sender is worked out
+        self.assertEqual(self.ok("inbox", "--as", there, project=self.other)["pending_total"], 1)
 
 
 if __name__ == "__main__":
