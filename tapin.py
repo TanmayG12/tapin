@@ -344,15 +344,22 @@ def program(provider):
     return found or die("cannot find the %s command" % provider)
 
 
-def is_open(session, env):
-    """True if a running Claude Code process of the env's profile holds this session; None if unknown."""
-    try:
-        done = subprocess.run([program("claude"), "agents", "--json"], stdin=subprocess.DEVNULL, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-        return any(isinstance(a, dict) and a.get("sessionId") == session and a.get("pid")
-                   for a in json.loads(done.stdout))
-    except (ValueError, TypeError, subprocess.TimeoutExpired):
-        return None
+def is_open(session, profile):
+    """True if Claude Code runs this session in any profile sharing its transcripts; None if it cannot tell."""
+    store, unknown = (Path.home() / ("." + profile) / "projects").resolve(), False
+    for root in sorted(Path.home().glob(".claude*/projects")):
+        if root.resolve() != store:
+            continue
+        try:
+            done = subprocess.run([program("claude"), "agents", "--json"], stdin=subprocess.DEVNULL,
+                                  env=clean_env(root.parent.name[1:]), stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, timeout=20)
+            if any(isinstance(a, dict) and a.get("sessionId") == session and a.get("pid")
+                   for a in json.loads(done.stdout)):
+                return True
+        except (ValueError, TypeError, subprocess.TimeoutExpired):
+            unknown = True
+    return None if unknown else False
 
 
 def clean_env(profile="claude"):
@@ -569,7 +576,7 @@ def cmd_ask(args, project, folders):
         if busy(args.thread, path):
             die("that thread is in the middle of a turn. Use steer to reach it now, or queue for when it finishes.")
         if provider == "claude":
-            held = is_open(session, clean_env(profile))
+            held = is_open(session, profile)
             if held is not False:
                 return leave(args, sender, folder, held)
     wake(args.thread, sender, stdin_body(), args.timeout, provider, profile, session, folder)

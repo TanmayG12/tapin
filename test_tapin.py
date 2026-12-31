@@ -378,6 +378,19 @@ class Tapin(unittest.TestCase):
         self.assertIsNone(call)
         self.assertEqual((result["state"], result["open"]), ("pending", True))
 
+    def test_ask_checks_every_profile_that_shares_the_transcripts(self):
+        self.fakes()
+        self.age()
+        (self.home / ".claude-qa").mkdir()
+        (self.home / ".claude-qa/projects").symlink_to(self.home / ".claude/projects")
+        path = self.home / "bin/claude"
+        path.write_text(path.read_text().replace(
+            "print(os.environ.get('OPEN', '[]'))",
+            "print(os.environ['OPEN'] if os.environ.get('CLAUDE_CONFIG_DIR', '').endswith('qa') else '[]')"))
+        result, call = self.ask("ask", CLAUDE, OPEN=json.dumps([{"sessionId": A, "pid": 7}]))
+        self.assertIsNone(call)
+        self.assertEqual((result["state"], result["open"]), ("pending", True))
+
     def test_ask_does_not_resume_a_claude_thread_it_cannot_check(self):
         self.fakes()
         self.age()
