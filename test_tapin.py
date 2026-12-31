@@ -340,12 +340,41 @@ class Tapin(unittest.TestCase):
         self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.home / ".claude-w2"))
         self.assertFalse([a for a in call["args"] if "dangerous" in a or "permission" in a])
 
-    def test_ask_copies_a_claude_thread_that_is_open(self):
+    def test_ask_leaves_an_open_claude_thread_a_message_instead_of_copying_it(self):
         self.fakes()
         self.age()
+        held = json.dumps([{"sessionId": A, "pid": 7}])
+        result, call = self.ask("ask", CLAUDE, stdin="hand over", OPEN=held, CODEX_THREAD_ID=C)
+        self.assertIsNone(call)  # nothing was resumed or forked
+        self.assertEqual((result["state"], result["open"], result["already_waiting"]), ("pending", True, False))
+        again, _ = self.ask("steer", CLAUDE, stdin="hand over", OPEN=held, CODEX_THREAD_ID=C)
+        self.assertEqual((again["id"], again["already_waiting"]), (result["id"], True))  # not stored twice
+        self.assertIn("1 unread", self.hook("UserPromptSubmit", A)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual([m["body"] for m in self.ok("inbox", "--as", CLAUDE)["messages"]], ["hand over"])
+        self.assertEqual(self.ok("ack", result["id"], "--as", CLAUDE)["state"], "acknowledged")
+        sent = self.ok("status", "--as", CODEX)["messages"][0]
+        self.assertEqual((sent["id"], sent["state"]), (result["id"], "acknowledged"))
+
+    def test_ask_resumes_a_closed_claude_thread_and_checks_its_own_profile(self):
+        self.fakes()
+        self.age()
+        # Open in another profile only: the target's own profile lists nothing, so it is resumed as itself.
+        self.fake("claude", "print(json.dumps(dict(type='result', result='resumed', session_id=%r)))" % A)
+        path = self.home / "bin/claude"
+        path.write_text(path.read_text().replace(
+            "print(os.environ.get('OPEN', '[]'))",
+            "print(os.environ.get('OPEN', '[]') if os.environ.get('CLAUDE_CONFIG_DIR') else '[]')"))
         result, call = self.ask("ask", CLAUDE, OPEN=json.dumps([{"sessionId": A, "pid": 7}]))
-        self.assertIn("--fork-session", call["args"])
-        self.assertTrue(result["answered_by_copy"])
+        self.assertEqual(call["args"], ["-p", "--output-format", "json", "--resume", A])
+        self.assertEqual((result["answer"], result["answered_by_copy"]), ("resumed", False))
+
+    def test_ask_does_not_resume_a_claude_thread_it_cannot_check(self):
+        self.fakes()
+        self.age()
+        result, call = self.ask("ask", CLAUDE, OPEN="not json")
+        self.assertIsNone(call)
+        self.assertEqual((result["state"], result["open"]), ("pending", None))
+        self.assertIn("could not tell", result["note"])
 
     def test_ask_new_starts_a_thread_in_the_project(self):
         self.fakes()

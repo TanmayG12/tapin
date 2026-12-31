@@ -345,14 +345,14 @@ def program(provider):
 
 
 def is_open(session, env):
-    """True if a running Claude Code process holds this session."""
+    """True if a running Claude Code process of the env's profile holds this session; None if unknown."""
     try:
         done = subprocess.run([program("claude"), "agents", "--json"], stdin=subprocess.DEVNULL, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
         return any(isinstance(a, dict) and a.get("sessionId") == session and a.get("pid")
                    for a in json.loads(done.stdout))
     except (ValueError, TypeError, subprocess.TimeoutExpired):
-        return True  # unknown: a copy is the safe choice
+        return None
 
 
 def clean_env(profile="claude"):
@@ -503,15 +503,11 @@ def cmd_usage():
 
 
 def run_agent(provider, profile, session, folder, prompt, timeout):
-    """One headless turn. Returns (session id, answer, answered by a copy). Adds no permissions."""
+    """One headless turn. Returns (session id, answer). Adds no permissions."""
     env = clean_env(profile)
     env[DEPTH] = str(int(os.environ.get(DEPTH) or 0) + 1)
-    copy = False
     if provider == "claude":
-        command = [program("claude"), "-p", "--output-format", "json"]
-        if session:
-            copy = is_open(session, env)
-            command += ["--resume", session] + (["--fork-session"] if copy else [])
+        command = [program("claude"), "-p", "--output-format", "json"] + (["--resume", session] if session else [])
     else:
         command = [program("codex"), "exec"] + (["resume", "--skip-git-repo-check"] if session else [])
         command += ["--json"] + ([session] if session else []) + ["-"]
@@ -545,7 +541,7 @@ def run_agent(provider, profile, session, folder, prompt, timeout):
                 die("%s failed: %s" % (provider, answer))
     if child.returncode or answer is None:
         die("%s gave no answer (exit %s): %s" % (provider, child.returncode, (trouble or "\n".join(lines))[-600:]))
-    return session, answer, copy
+    return session, answer
 
 
 def cmd_ask(args, project, folders):
@@ -570,7 +566,30 @@ def cmd_ask(args, project, folders):
             die("the thread's folder no longer exists: " + folder)
         if busy(args.thread, path):
             die("that thread is in the middle of a turn. Use steer to reach it now, or queue for when it finishes.")
+        if provider == "claude":
+            held = is_open(session, clean_env(profile))
+            if held is not False:
+                return leave(args, sender, folder, held)
     wake(args.thread, sender, stdin_body(), args.timeout, provider, profile, session, folder)
+
+
+def leave(args, sender, home, held):
+    """An open Claude Code chat is not copied or resumed a second time: its mailbox gets the message instead."""
+    body, kind = stdin_body(), "steer" if args.command == "steer" else "queue"
+    with mailbox() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT id FROM messages WHERE project=? AND sender=? AND recipient=? AND body=? "
+                         "AND checked_at IS NULL AND acknowledged_at IS NULL", (home, sender or "unknown", args.thread,
+                                                                               body)).fetchone()
+        key = row["id"] if row else str(uuid.uuid4())
+        if not row:
+            db.execute("INSERT INTO messages (id, project, sender, recipient, body, sent_at, kind) VALUES "
+                       "(?,?,?,?,?,?,?)", (key, home, sender or "unknown", args.thread, body, iso(), kind))
+    show(id=key, state="pending", thread=args.thread, open=held, already_waiting=bool(row),
+         note="%s, so Tapin did not wake it or start a copy. The message waits in its mailbox. If its app has the "
+              "Tapin hook, the chat is told on its next prompt. Check with status: checked_at means it read the "
+              "message, acknowledged_at means it handled it." % (
+                  "The chat is open in Claude Code" if held else "Tapin could not tell whether the chat is open"))
 
 
 def framed(sender, body, ending=""):
@@ -591,11 +610,11 @@ def wake(thread, sender, body, timeout, provider, profile, session, folder):
         db.execute("INSERT INTO asks VALUES (?,?,?,NULL)", (key, target, now))
     prompt = framed(sender, body, " Your final reply goes back to that agent.")
     try:
-        session, answer, copy = run_agent(provider, profile, session, folder, prompt, timeout)
+        session, answer = run_agent(provider, profile, session, folder, prompt, timeout)
     finally:
         with mailbox() as db:
             db.execute("UPDATE asks SET ended=? WHERE id=?", (time.time(), key))
-    show(warning=UNTRUSTED, thread="%s/%s:%s" % (provider, profile, session), answered_by_copy=copy, answer=answer)
+    show(warning=UNTRUSTED, thread="%s/%s:%s" % (provider, profile, session), answered_by_copy=False, answer=answer)
 
 
 def cmd_interject(args, project, folders):
