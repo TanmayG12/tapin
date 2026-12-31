@@ -438,6 +438,21 @@ else:
         self.assertEqual([a["account"] for a in self.ask("usage")[0]["accounts"] if a["room"] is None], ["claude", "claude-w2"])
         self.assertIn("signed out", self.ask("usage")[0]["accounts"][-1]["error"])
 
+    def test_usage_counts_each_login_once(self):
+        shared = self.home / ".claude-qa"  # its own login, but the same chats folder as the main profile
+        shared.mkdir()
+        (shared / "projects").symlink_to(self.home / ".claude/projects")
+        self.fake("claude", """
+who = os.environ.get('CLAUDE_CONFIG_DIR', '')
+if args == ['auth', 'status']:
+    print(json.dumps(dict(email='qa@x.test' if 'qa' in who else 'me@x.test', orgId='o')))
+else:
+    print(json.dumps(dict(result='Current week (all models): 10% used')))""")
+        found = {a["account"]: a for a in self.ask("usage")[0]["accounts"]}
+        self.assertEqual((found["claude"]["login"], found["claude"]["same_login"]), ("me@x.test", ["claude-w2"]))
+        self.assertEqual(found["claude-qa"]["login"], "qa@x.test")
+        self.assertNotIn("claude-w2", found)
+
     def test_reset_times_and_order(self):
         now = tapin.datetime.now()
         later = now + tapin.timedelta(days=6)

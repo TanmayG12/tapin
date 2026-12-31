@@ -405,6 +405,14 @@ def claude_usage(profile):
     return found or {"error": "no plan usage: signed out, or using an API key"}
 
 
+def claude_login(profile):
+    """The email and organization a profile is signed in with, or None."""
+    done = subprocess.run([program("claude"), "auth", "status"], env=clean_env(profile), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    status = json.loads(done.stdout)
+    return (status["email"], status.get("orgId")) if status.get("email") else None
+
+
 def codex_usage(profile):
     lines = [{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "tapin", "version": "0"}}},
              {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}]
@@ -439,12 +447,10 @@ def usage():
     """Every account, best to use first: what is left of the week, per day until it resets, so none goes to waste.
 
     Room is what is left of the tightest window. An account with little room comes after the others.
+    Profiles signed in to the same account share its limits, so they are one entry.
     """
-    home, seen, profiles = Path.home(), set(), []
-    for path in sorted(home.glob(".claude*/projects")):
-        if path.resolve() not in seen:
-            seen.add(path.resolve())
-            profiles.append((claude_usage, path.parent.name[1:]))
+    home = Path.home()
+    profiles = [(claude_usage, path.parent.name[1:]) for path in sorted(home.glob(".claude*/projects"))]
     if (home / ".codex").is_dir():
         profiles.append((codex_usage, "codex"))
 
@@ -454,7 +460,12 @@ def usage():
         except (Exception, SystemExit) as error:  # one broken account must not hide the others
             found = {"error": str(error)[:160] or type(error).__name__}
         left = [found[key]["left"] for key in ("five_hour", "week") if key in found]
-        return dict({"account": item[1], "room": min(left) if left else None}, **found)
+        try:
+            login = claude_login(item[1]) if item[0] is claude_usage else None
+        except (Exception, SystemExit):  # an older Claude Code: list the profile on its own
+            login = None
+        return login, dict({"account": item[1], "room": min(left) if left else None},
+                           **dict({"login": login[0]} if login else {}, **found))
 
     def order(a):
         week = a.get("week") or a.get("five_hour") or {"left": 0}
@@ -462,7 +473,16 @@ def usage():
         return a["room"] is None, (a["room"] or 0) < 20, -week["left"] / days, a["account"]
 
     with ThreadPoolExecutor(8) as pool:
-        return sorted(pool.map(check, profiles), key=order)
+        checked = list(pool.map(check, profiles))
+    accounts, first = [], {}
+    for login, account in checked:
+        if login in first:
+            first[login].setdefault("same_login", []).append(account["account"])
+            continue
+        if login:
+            first[login] = account
+        accounts.append(account)
+    return sorted(accounts, key=order)
 
 
 def duration(hours):
@@ -473,12 +493,13 @@ def cmd_usage():
     accounts = usage()
     if not sys.stdout.isatty():
         return show(accounts=accounts)
-    row = "%-14s %-13s %-10s %-10s %s"
-    print(row % ("ACCOUNT", "5 HOURS LEFT", "RESETS IN", "WEEK LEFT", "RESETS IN"))
+    row = "%-14s %-13s %-10s %-10s %-10s %s"
+    print(row % ("ACCOUNT", "5 HOURS LEFT", "RESETS IN", "WEEK LEFT", "RESETS IN", "LOGIN"))
     for a in accounts:
         cells = [text for key in ("five_hour", "week") for text in
                  (("%d%%" % a[key]["left"], duration(a[key]["hours_to_reset"])) if key in a else ("-", "-"))]
-        print(a["account"].ljust(15) + a["error"] if "error" in a else row % tuple([a["account"]] + cells))
+        print(a["account"].ljust(15) + a["error"] if "error" in a else row % tuple(
+            [a["account"]] + cells + [", also ".join([a.get("login", "-")] + a.get("same_login", []))]))
 
 
 def run_agent(provider, profile, session, folder, prompt, timeout):

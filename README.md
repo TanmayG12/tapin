@@ -96,11 +96,13 @@ Results are JSON. Commands cover one project: the folder your chat started in, o
 ## Usage
 
 ```text
-ACCOUNT        5 HOURS LEFT  RESETS IN  WEEK LEFT  RESETS IN
-claude-work    97%           4h         48%        23h
-claude         96%           1h         97%        6d 10h
-codex          -             -          58%        6d 0h
+ACCOUNT        5 HOURS LEFT  RESETS IN  WEEK LEFT  RESETS IN  LOGIN
+claude-work    97%           4h         48%        23h        work@example.com
+claude         96%           1h         97%        6d 10h     me@example.com, also claude-2
+codex          -             -          58%        6d 0h      -
 ```
+
+Profiles signed in to the same account share its limits, so they are one row.
 
 `tapin usage` asks Claude Code and Codex for the numbers they show you themselves. No model runs, so it costs nothing. The best account to use comes first: the one with the most of its week left for each day until it resets, so nothing goes to waste. Accounts with under 20% left come after the others. Accounts are Claude Code profiles, which are folders such as `~/.claude-work` used through `CLAUDE_CONFIG_DIR`, and Codex. Agents get the same as JSON.
 
