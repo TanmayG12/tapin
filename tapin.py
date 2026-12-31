@@ -361,6 +361,8 @@ def clean_env(profile="claude"):
     env = {k: v for k, v in os.environ.items() if k not in drop and k not in dict(SELF)}
     if profile not in ("claude", "codex"):
         env["CLAUDE_CONFIG_DIR"] = str(Path.home() / ("." + profile))
+    else:
+        env.pop("CLAUDE_CONFIG_DIR", None)  # the caller's own profile, not the default one
     return env
 
 
@@ -582,6 +584,8 @@ def leave(args, sender, home, held):
                          "AND checked_at IS NULL AND acknowledged_at IS NULL", (home, sender or "unknown", args.thread,
                                                                                body)).fetchone()
         key = row["id"] if row else str(uuid.uuid4())
+        if row and kind == "steer":
+            db.execute("UPDATE messages SET kind='steer' WHERE id=?", (key,))
         if not row:
             db.execute("INSERT INTO messages (id, project, sender, recipient, body, sent_at, kind) VALUES "
                        "(?,?,?,?,?,?,?)", (key, home, sender or "unknown", args.thread, body, iso(), kind))
