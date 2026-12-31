@@ -9,7 +9,8 @@ Everything runs as you, on your machine. That is the whole boundary.
 **What the tool is meant to guarantee**
 
 - Tapin opens transcripts read-only and never changes them. `ask` runs the app that owns the chat, and that app adds the new turn to its own transcript or to a copy.
-- `ask` never passes a flag that skips approvals or loosens a sandbox. It refuses chains of more than two agents and more than 20 asks an hour.
+- `ask` never passes a flag that skips approvals or loosens a sandbox. By default it refuses chains of more than two agents.
+- `setup` is the only command that edits your apps' settings. It adds one hook and keeps a copy of each original.
 - A Claude Code transcript is opened only if its project folder matches `--project`, unless you pass `--all-projects`. Codex stores sessions together. Tapin uses session headers to identify the project before showing any messages.
 - Only visible user and assistant text is shown. Tool calls, reasoning, system text, developer text and subagent threads are left out.
 - Text recorded while a thread was in another folder is withheld.

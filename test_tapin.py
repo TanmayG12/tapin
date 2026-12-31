@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -364,9 +365,97 @@ class Tapin(unittest.TestCase):
         self.assertIn("chain", self.ask("ask", CODEX, code=1, TAPIN_DEPTH="2")[0])
         self.assertIn("either", self.ask("ask", code=1)[0])
         self.assertFalse((self.home / "call.json").exists())
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), contextlib.closing(tapin.mailbox()) as db, db:
-            db.executemany("INSERT INTO asks VALUES (?,?,?,?)", [(str(n), "x", 9e9, 9e9) for n in range(20)])
-        self.assertIn("limit", self.ask("ask", CODEX, code=1)[0])
+        for _ in range(3):  # no limit unless one is set
+            self.ask("ask", CODEX)
+        self.assertIn("limit", self.ask("ask", CODEX, code=1, TAPIN_MAX_ASKS_PER_HOUR="3")[0])
+        self.ask("ask", CODEX, TAPIN_DEPTH="2", TAPIN_MAX_DEPTH="3")
+
+    def working(self):
+        self.claude(".claude", A, [self.said(A, "user", "still working")])
+        self.codex(C, [self.event("task_started", "")])
+
+    def test_steer_arrives_mid_turn_and_queue_at_the_end(self):
+        self.fakes()
+        self.working()
+        self.assertEqual(self.ask("queue", CLAUDE, stdin="later", CODEX_THREAD_ID=C)[0]["state"], "pending")
+        self.assertIsNone(self.hook("PostToolUse", A))
+        self.assertIn("1 unread", self.hook("Stop", A)["reason"])
+        self.ask("steer", CLAUDE, stdin="now", CODEX_THREAD_ID=C)
+        told = self.hook("PostToolUse", A)["hookSpecificOutput"]
+        self.assertEqual(told["hookEventName"], "PostToolUse")
+        self.assertIn("1 unread", told["additionalContext"])
+        self.assertEqual([m["kind"] for m in self.ok("inbox", "--as", CLAUDE)["messages"]], ["queue", "steer"])
+        self.assertIsNone(self.hook("PostToolUse", A))
+        self.assertFalse((self.home / "call.json").exists())  # nobody was woken
+        self.ask("steer", CODEX, CLAUDE_CODE_SESSION_ID=A)
+        self.assertIn("1 unread", self.hook("PostToolUse", C)["hookSpecificOutput"]["additionalContext"])
+
+    def test_queue_waits_for_a_codex_turn_to_end(self):
+        self.fakes()
+        path = self.codex(C, [self.event("task_started", "")])
+        waiting = subprocess.Popen([sys.executable, "-B", SCRIPT, "queue", CODEX], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, cwd=str(self.project),
+                                   env={"HOME": str(self.home), "PATH": str(self.home / "bin")})
+        with self.assertRaises(subprocess.TimeoutExpired):
+            waiting.wait(timeout=1.5)
+        self.assertFalse((self.home / "call.json").exists())
+        with path.open("a") as handle:
+            handle.write(json.dumps(self.event("task_complete", "")) + "\n")
+        self.assertEqual(json.loads(waiting.communicate(b"then test it", timeout=10)[0])["answer"], "codex says hi")
+        self.working()
+        self.assertIn("still working", self.ask("queue", CODEX, "--timeout", "1", code=1)[0])
+
+    def test_reading_a_steer_message_leaves_queued_ones_for_later(self):
+        self.working()
+        self.ask("queue", CLAUDE, stdin="later", CODEX_THREAD_ID=C)
+        self.ask("steer", CLAUDE, stdin="now", CODEX_THREAD_ID=C)
+        command = self.hook("PostToolUse", A)["hookSpecificOutput"]["additionalContext"].split("run: ")[1]
+        shown = subprocess.run(["/bin/sh", "-c", command], stdout=subprocess.PIPE, check=True,
+                               env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+        self.assertEqual([m["body"] for m in json.loads(shown.stdout)["messages"]], ["now"])
+        self.assertIn("1 unread", self.hook("Stop", A)["reason"])
+
+    def test_setup_keeps_existing_settings_and_runs_once(self):
+        mine = {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+        settings = self.home / ".claude/settings.json"
+        settings.write_text(json.dumps(mine))
+        settings.chmod(0o640)
+        self.assertEqual(len(self.ask("setup")[0]["changed"]), 3)
+        after = json.loads(settings.read_text())
+        self.assertEqual((after["model"], after["hooks"]["Stop"][0]), ("x", mine["hooks"]["Stop"][0]))
+        self.assertEqual({len(after["hooks"][e]) for e in ("UserPromptSubmit", "PostToolUse")}, {1})
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o640)
+        self.assertEqual(json.loads((self.home / ".claude/settings.json.before-tapin").read_text()), mine)
+        self.assertIn("hook", json.loads((self.home / ".codex/hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["command"])
+        self.assertEqual(self.ask("setup")[0]["changed"], [])
+
+    def test_setup_changes_nothing_if_a_file_is_broken(self):
+        (self.home / ".codex/hooks.json").write_text("{oops")
+        self.assertIn("nothing was changed", self.ask("setup", code=1)[0])
+        self.assertFalse((self.home / ".claude/settings.json").exists())
+
+    def test_steer_and_queue_wake_an_idle_thread(self):
+        self.fakes()
+        self.age()
+        self.assertEqual(self.ask("steer", CODEX)[0]["answer"], "codex says hi")
+        self.assertEqual(self.ask("queue", CLAUDE)[0]["answer"], "claude says hi")
+
+    def test_new_accepts_another_claude_profile(self):
+        self.fakes()
+        result, call = self.ask("ask", "--new", "claude-w2")
+        self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.home / ".claude-w2"))
+        self.assertIn("--new takes", self.ask("ask", "--new", "gemini", code=1)[0])
+
+    def test_older_mailboxes_keep_working(self):
+        (self.home / ".agent-chat").mkdir()
+        with contextlib.closing(sqlite3.connect(str(self.home / ".agent-chat/mailbox.sqlite3"))) as db, db:
+            db.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, project TEXT NOT NULL, sender TEXT NOT NULL, "
+                       "recipient TEXT NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL, checked_at TEXT, "
+                       "acknowledged_at TEXT)")
+            db.execute("INSERT INTO messages VALUES ('old',?,?,?,'kept','2026',NULL,NULL)",
+                       (str(self.project), CLAUDE, CODEX))
+        found = self.ok("inbox", "--as", CODEX)["messages"][0]
+        self.assertEqual((found["body"], found["kind"]), ("kept", "note"))
 
     def test_ask_reports_failure_and_timeout(self):
         self.age()
