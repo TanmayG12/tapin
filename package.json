@@ -1,5 +1,5 @@
 {
-  "name": "tapin",
+  "name": "tapin-cli",
   "version": "0.3.3",
   "description": "Let any Claude Code or Codex chat wake another one, ask it something and get the answer.",
   "bin": { "tapin": "tapin.py" },

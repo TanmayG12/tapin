@@ -27,7 +27,7 @@ $ echo "What did we decide about the login bug?" | tapin ask codex/codex:2222222
 You need Python 3.9 or later on macOS or Linux, and the `claude` or `codex` command, signed in.
 
 ```sh
-npm install -g github:TanmayG12/tapin
+npm install -g tapin-cli
 ```
 
 Or, without npm: `pipx install git+https://github.com/TanmayG12/tapin.git`
