@@ -266,6 +266,7 @@ def cmd_list(args, project, folders):
 
 
 def cmd_search(args, project, folders):
+    args.text = " ".join(args.text)
     words = args.text.casefold().split() or die("nothing to search for")
     # Compare the longest plain word against raw bytes first, so most files are never parsed.
     probe = max(re.findall(r"[A-Za-z0-9]+", args.text) or [""], key=len).lower().encode()
@@ -700,7 +701,7 @@ def main():
         return sub
 
     command("list", cmd_list, "threads in the project, newest first")
-    command("search", cmd_search, "threads with a visible message containing every word, newest first").add_argument("text")
+    command("search", cmd_search, "threads with a visible message containing every word, newest first").add_argument("text", nargs="+")
     sub = command("ask", cmd_ask, "wake a thread, or start one, with a message from stdin; prints its answer",
                   limit=False)
     sub.add_argument("thread", nargs="?")

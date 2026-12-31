@@ -4,6 +4,8 @@
 
 Tap in any chat from any other. Tapin wakes it up, asks your question and brings back the answer, with everything that chat already knows.
 
+![A Claude Code chat uses tapin to wake a closed Codex chat and gets its answer](demo.gif)
+
 ```console
 $ echo "What did we decide about the login bug?" | tapin ask codex/codex:22222222-2222-4222-8222-222222222222
 {

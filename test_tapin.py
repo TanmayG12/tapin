@@ -436,6 +436,11 @@ else:
         self.assertEqual([a["account"] for a in self.ask("usage")[0]["accounts"] if a["room"] is None], ["claude", "claude-w2"])
         self.assertIn("signed out", self.ask("usage")[0]["accounts"][-1]["error"])
 
+    def test_search_takes_several_words_without_quotes(self):
+        self.codex(C, [self.event("user_message", "keep the retry limit at five")])
+        self.assertEqual(self.ask("search", "retry", "five"), self.ask("search", "retry five"))
+        self.assertIn(CODEX, json.dumps(self.ask("search", "retry", "five")))
+
     def test_setup_keeps_existing_settings_and_runs_once(self):
         mine = {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
         settings = self.home / ".claude/settings.json"

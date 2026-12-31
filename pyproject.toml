@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tapin"
-version = "0.3.0"
+version = "0.3.1"
 description = "Let any Claude Code or Codex chat wake another one, ask it something and get the answer."
 readme = "README.md"
 requires-python = ">=3.9"
