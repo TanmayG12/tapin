@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Agent Super Bridge lets Claude Code and Codex exchange messages in one project.
 
-Local, same-user, on request only. Transcripts are opened read-only. See README.md.
+Local, same-user, no background process. Transcripts are opened read-only. See README.md.
 """
 import argparse
 import functools
 import json
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import sys
@@ -274,6 +275,37 @@ def cmd_status(args, project, folders):
     show(messages=[summary(row) for row in rows])
 
 
+def cmd_hook():
+    """Claude Code / Codex hook: say that unread messages exist, never what they say.
+
+    Hook output can carry more authority than ordinary text, so message bodies stay behind inbox.
+    """
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        die("hook expects the JSON that Claude Code or Codex sends on stdin")
+    event = event if isinstance(event, dict) else {}
+    name, session = event.get("hook_event_name"), event.get("session_id")
+    if (name not in ("UserPromptSubmit", "Stop") or event.get("agent_id")
+            or event.get("stop_hook_active")  # continue a finished turn once at most
+            or not isinstance(session, str) or not re.fullmatch(UUID, session)
+            or not (Path.home() / ".agent-chat/mailbox.sqlite3").exists()):
+        return
+    with mailbox() as db:
+        rows = db.execute("SELECT project, recipient FROM messages WHERE recipient LIKE '%:' || ? "
+                          "AND checked_at IS NULL AND acknowledged_at IS NULL", (session,)).fetchall()
+    if not rows:
+        return
+    project, me = rows[0]
+    text = ("Agent Super Bridge: %d unread message(s) from other agent threads for this thread. To read them, run: %s"
+            % (len(rows), " ".join(shlex.quote(part) for part in (
+                "python3", os.path.abspath(__file__), "--project", project, "inbox", "--as", me))))
+    if name == "Stop":
+        show(decision="block", reason=text)
+    else:
+        show(hookSpecificOutput={"hookEventName": name, "additionalContext": text})
+
+
 def count(value):
     number = int(value)
     if not 1 <= number <= 500:
@@ -290,7 +322,7 @@ def position(value):
 
 def main():
     parser = argparse.ArgumentParser(prog="agent_chat.py", description=__doc__)
-    parser.add_argument("--project", required=True, help="absolute path; only threads with exactly this cwd")
+    parser.add_argument("--project", help="absolute path; only threads with exactly this cwd (all but hook)")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name, run, text, limit=True):
@@ -314,7 +346,13 @@ def main():
     command("status", cmd_status, "states of sent and received messages").add_argument(
         "--as", dest="me", required=True)
 
+    commands.add_parser("hook", help="for app hooks: report unread messages for the calling thread")
+
     args = parser.parse_args()
+    if args.command == "hook":
+        return cmd_hook()
+    if not args.project:
+        parser.error("the following arguments are required: --project")
     if not os.path.isabs(args.project) or not os.path.isdir(args.project):
         die("--project must be an absolute path to an existing folder")
     project = os.path.realpath(args.project)

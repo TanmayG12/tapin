@@ -257,6 +257,41 @@ class AgentChat(unittest.TestCase):
         self.assertEqual(digest(), before)
         self.assertNotIn(b"hello from", (self.home / ".agent-chat/mailbox.sqlite3").read_bytes())
 
+    # hook
+    def hook(self, event, session, **extra):
+        done = subprocess.run([sys.executable, "-B", SCRIPT, "hook"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              input=json.dumps(dict({"hook_event_name": event, "session_id": session}, **extra)).encode(),
+                              env={"HOME": str(self.home)})
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        return json.loads(done.stdout) if done.stdout else None
+
+    def test_hook_announces_unread_messages_without_their_text(self):
+        self.ok("send", "--from", CLAUDE, "--to", CODEX, stdin="SECRET BODY")
+        prompt = self.hook("UserPromptSubmit", C)["hookSpecificOutput"]
+        stop = self.hook("Stop", C, stop_hook_active=False)
+        self.assertEqual((prompt["hookEventName"], stop["decision"]), ("UserPromptSubmit", "block"))
+        for text in (prompt["additionalContext"], stop["reason"]):
+            self.assertIn("1 unread", text)
+            self.assertNotIn("SECRET", text)
+        # the suggested command works as printed, and reading the message ends the reminders
+        command = stop["reason"].split("run: ")[1]
+        shown = subprocess.run(["/bin/sh", "-c", command], stdout=subprocess.PIPE, check=True,
+                               env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+        self.assertEqual(json.loads(shown.stdout)["messages"][0]["body"], "SECRET BODY")
+        self.assertIsNone(self.hook("UserPromptSubmit", C))
+        self.assertIsNone(self.hook("Stop", C))
+
+    def test_hook_stays_silent_when_it_should(self):
+        self.assertIsNone(self.hook("Stop", C))
+        self.assertFalse((self.home / ".agent-chat").exists())  # no mailbox is created just by checking
+        self.ok("send", "--from", CLAUDE, "--to", CODEX, stdin="hi")
+        self.assertIsNone(self.hook("Stop", A))  # the sender
+        self.assertIsNone(self.hook("Stop", C, stop_hook_active=True))  # no endless turn
+        self.assertIsNone(self.hook("Stop", C, agent_id="sub"))
+        self.assertIsNone(self.hook("PreToolUse", C))
+        self.assertIsNone(self.hook("Stop", "%"))
+        self.assertIsNotNone(self.hook("Stop", C))
+
 
 if __name__ == "__main__":
     unittest.main()

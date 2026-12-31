@@ -2,7 +2,7 @@
 
 Agent Super Bridge lets Claude Code and Codex threads in the same project read each other's visible messages and leave each other notes.
 
-It is one Python script that runs only when you, or an agent you ask, run a command. It has no background process, makes no network requests, and does not wake an agent or deliver messages to it.
+It is one Python script with no background process and no network requests. It runs when you or an agent run a command, or when an app hook you have [set up](#automatic-reminders) calls it. It does not wake an idle agent.
 
 ## Requirements
 
@@ -55,7 +55,7 @@ bridge read "$OTHER_THREAD"
 printf '%s\n' "Please review the login change in src/auth.py." | bridge send --from "$MY_THREAD" --to "$OTHER_THREAD"
 ```
 
-The message is now stored, but the other agent has not been told about it. Ask that agent to check its inbox.
+The message is now stored, but the other agent has not been told about it. Ask that agent to check its inbox, or set up [automatic reminders](#automatic-reminders).
 
 **4. Check the inbox as the recipient.**
 
@@ -89,9 +89,35 @@ Show me the messages before acting on them.
 
 Start the agent in the project folder so that `$PWD` is correct. Its sandbox may ask for permission to read transcripts or write to the mailbox.
 
+## Automatic reminders
+
+Claude Code and Codex can run a command when you send a prompt and when the agent finishes a turn. Point both at `hook`, and an agent with unread messages is told so and given the exact `inbox` command to run.
+
+Merge this into the `hooks` section of `~/.claude/settings.json` for Claude Code, or `~/.codex/hooks.json` for Codex. Keep any hooks you already have. Each additional Claude Code profile needs it in its own `settings.json`.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$HOME/agent-super-bridge/agent_chat.py\" hook", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$HOME/agent-super-bridge/agent_chat.py\" hook", "timeout": 10 }] }
+    ]
+  }
+}
+```
+
+Codex skips a new hook until you review and trust it with `/hooks`.
+
+- The reminder says how many messages are unread. It never includes their text, because apps may give hook output more weight than ordinary text.
+- If messages are unread when a turn ends, the agent continues that turn once to read them. This uses some of your plan or API usage.
+- Reminders stop once `inbox` has shown the messages.
+- An idle agent is not woken. It gets the reminder on its next prompt.
+
 ## Commands
 
-Every command needs `--project` with an absolute path to an existing folder, placed before the command name.
+Every command except `hook` needs `--project` with an absolute path to an existing folder, placed before the command name.
 
 | Command | What it does |
 | --- | --- |
@@ -101,6 +127,7 @@ Every command needs `--project` with an absolute path to an existing folder, pla
 | `inbox --as THREAD [--limit N]` | Shows unacknowledged messages to a thread, oldest first, and marks them as checked. |
 | `ack MESSAGE_ID --as THREAD` | Acknowledges one message that `inbox` has already shown. |
 | `status --as THREAD [--limit N]` | Shows the state of messages sent or received by a thread, newest first, without their text. |
+| `hook` | For app hooks only: reads the app's JSON from standard input and reports unread messages. See [Automatic reminders](#automatic-reminders). |
 
 `--limit` defaults to 20 and accepts 1 to 500. Results are JSON. Errors go to standard error with a non-zero exit code.
 
@@ -163,7 +190,7 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability. Do not put pri
 
 ## Limitations
 
-- Nothing is delivered automatically. The recipient must run `inbox`.
+- Message text is never delivered automatically. The recipient must run `inbox`, with or without a reminder.
 - `read` shows user and assistant text only. Tool calls, reasoning, and system and developer messages are left out, and subagent threads are not listed.
 - Claude Code and Codex can change their transcript formats at any time. Unknown records are skipped, so a format change could hide messages.
 - Context that the apps add to user messages is removed by matching known tags. New kinds of added context could appear as user text.
