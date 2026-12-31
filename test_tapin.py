@@ -431,10 +431,31 @@ else:
         accounts = self.ask("usage")[0]["accounts"]
         self.assertEqual([(a["account"], a["room"]) for a in accounts], [("claude", 80), ("codex", 58), ("claude-w2", 10)])
         self.assertEqual((accounts[0]["five_hour"]["used"], accounts[0]["week_big"]["used"]), (5, 99))
+        self.assertEqual((accounts[0]["week"]["left"], accounts[0]["week"]["used"]), (80, 20))
+        self.assertLessEqual(accounts[0]["week"]["hours_to_reset"], 24)
         self.assertTrue(self.ask("ask", "--new", "best")[0]["thread"].startswith("claude/claude:"))
         self.fake("claude", "print(json.dumps(dict(result='Not signed in')))")
         self.assertEqual([a["account"] for a in self.ask("usage")[0]["accounts"] if a["room"] is None], ["claude", "claude-w2"])
         self.assertIn("signed out", self.ask("usage")[0]["accounts"][-1]["error"])
+
+    def test_reset_times_and_order(self):
+        now = tapin.datetime.now()
+        later = now + tapin.timedelta(days=6)
+        self.assertEqual(tapin.reset_time(later.strftime("%b %d, %Y at 7am (X)")),
+                         later.replace(hour=7, minute=0, second=0, microsecond=0))
+        self.assertEqual(tapin.reset_time(later.strftime("%b %d at 12:40pm (X)")).strftime("%H:%M"), "12:40")
+        self.assertTrue(now < tapin.reset_time("12am (X)") <= now + tapin.timedelta(days=1))
+        self.assertIsNone(tapin.reset_time("soon"))
+        self.assertEqual([tapin.duration(h) for h in (None, 5, 47, 150)], ["-", "5h", "1d 23h", "6d 6h"])
+
+        self.fake("claude", """
+import datetime
+w2 = 'w2' in os.environ.get('CLAUDE_CONFIG_DIR', '')
+at = datetime.datetime.now() + datetime.timedelta(days=1 if w2 else 6)
+print(json.dumps(dict(result='Current week (all models): %d%% used \\u00b7 resets %s (X)' % (
+    52 if w2 else 3, at.strftime('%b %d, %Y at 8pm')))))""")
+        names = [a["account"] for a in self.ask("usage")[0]["accounts"]]
+        self.assertEqual(names[:2], ["claude-w2", "claude"])  # half a week left that ends tomorrow goes first
 
     def test_search_takes_several_words_without_quotes(self):
         self.codex(C, [self.event("user_message", "keep the retry limit at five")])

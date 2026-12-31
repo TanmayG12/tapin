@@ -17,7 +17,7 @@ $ echo "What did we decide about the login bug?" | tapin ask codex/codex:2222222
 
 - **Wake any chat.** Claude to Codex, Codex to Claude, or two chats in the same app.
 - **Steer or queue.** Reach a chat while it is working, or line up its next task.
-- **See which account has room.** 5-hour and weekly usage of every account, in one command.
+- **See which account has room.** What is left of every account's 5-hour and weekly limits, in one command.
 - **Start a new one.** `tapin ask --new codex` gets a second opinion from a fresh agent.
 - **Find the right one.** `tapin search "login bug"` looks through your past chats.
 - **Small.** One Python file. No server, no packages, no account.
@@ -71,8 +71,8 @@ Then say things like:
 | `search TEXT [--limit N]` | Finds chats with a visible message that contains every word. |
 | `read THREAD [--limit N] [--before POSITION]` | Shows a chat's visible messages, latest page first. |
 | `ask THREAD [--timeout SECONDS]` | Wakes a chat with a message from standard input and prints its answer. |
-| `ask --new claude\|codex` | Starts a new chat in the project and prints its answer. Also takes another Claude Code profile, such as `claude-work`, or `best` for the account with the most room. |
-| `usage` | Shows every account's 5-hour and weekly usage, most room first. |
+| `ask --new claude\|codex` | Starts a new chat in the project and prints its answer. Also takes another Claude Code profile, such as `claude-work`, or `best` for the first account in `usage`. |
+| `usage` | Shows what is left of every account's 5-hour and weekly limits, and when they reset. |
 | `steer THREAD` | Reaches a working chat after its current step. |
 | `queue THREAD` | Reaches a working chat when its current turn ends. |
 | `setup` | Adds the hook to your apps' settings. |
@@ -96,13 +96,13 @@ Results are JSON. Commands cover one project: the folder your chat started in, o
 ## Usage
 
 ```text
-ACCOUNT         ROOM  5 HOURS                            WEEK
-claude-work      96%    4% used, resets Dec 30 at 9pm      3% used, resets Jan 6 at 7am
-codex            58%  -                                   42% used, resets Jan 05, 20:38
-claude           15%   13% used, resets Dec 31 at 12am    85% used, resets Dec 31 at 5pm
+ACCOUNT        5 HOURS LEFT  RESETS IN  WEEK LEFT  RESETS IN
+claude-work    97%           4h         48%        23h
+claude         96%           1h         97%        6d 10h
+codex          -             -          58%        6d 0h
 ```
 
-`tapin usage` asks Claude Code and Codex for the numbers they show you themselves. No model runs, so it costs nothing. Room is what is left of an account's tightest window. Accounts are Claude Code profiles, which are folders such as `~/.claude-work` used through `CLAUDE_CONFIG_DIR`, and Codex. Agents get the same as JSON.
+`tapin usage` asks Claude Code and Codex for the numbers they show you themselves. No model runs, so it costs nothing. The best account to use comes first: the one with the most of its week left for each day until it resets, so nothing goes to waste. Accounts with under 20% left come after the others. Accounts are Claude Code profiles, which are folders such as `~/.claude-work` used through `CLAUDE_CONFIG_DIR`, and Codex. Agents get the same as JSON.
 
 ## Steer and queue
 

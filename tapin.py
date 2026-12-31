@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -366,6 +366,31 @@ def clean_env(profile="claude"):
 
 # --- usage --------------------------------------------------------------------
 
+def window(used, resets, at):
+    """One limit: percent used and left, and the hours until it starts again."""
+    hours = None if at is None else round(max(0.0, (at - datetime.now()).total_seconds() / 3600), 1)
+    return {"used": used, "left": max(0, 100 - used), "resets": resets, "hours_to_reset": hours}
+
+
+def reset_time(text):
+    """Read "Jan 6, 2027 at 7am (America/Toronto)"; the year, the date and the minutes can be missing."""
+    found = re.match(r"(?:([A-Z][a-z]{2}) (\d+)(?:, (\d{4}))? at )?(\d+)(?::(\d+))?([ap])m", text or "")
+    if not found:
+        return None
+    month, day, year, hour, minute, half = found.groups()
+    now = datetime.now()
+    clock = {"hour": int(hour) % 12 + 12 * (half == "p"), "minute": int(minute or 0), "second": 0, "microsecond": 0}
+    try:
+        if not month:
+            at = now.replace(**clock)
+            return at if at > now else at + timedelta(days=1)
+        month = datetime.strptime(month, "%b").month
+        at = now.replace(year=int(year or now.year), month=month, day=int(day), **clock)
+        return at.replace(year=at.year + 1) if not year and at < now - timedelta(days=30) else at
+    except ValueError:
+        return None
+
+
 def claude_usage(profile):
     """Claude Code answers /usage itself: no model is called and nothing is spent."""
     done = subprocess.run([program("claude"), "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
@@ -376,7 +401,7 @@ def claude_usage(profile):
     for name, scope, used, resets in re.findall(
             r"Current (session|week)(?: \(([^)]*)\))?: (\d+)% used(?: \u00b7 resets ([^\n]*))?", text):
         key = "five_hour" if name == "session" else "week" if scope in ("", "all models") else "week_" + scope.lower()
-        found[key] = {"used": int(used), "resets": resets}
+        found[key] = window(int(used), resets, reset_time(resets))
     return found or {"error": "no plan usage: signed out, or using an API key"}
 
 
@@ -401,17 +426,20 @@ def codex_usage(profile):
         child.kill()
         child.wait()
     limits, found = (reply.get("result") or {}).get("rateLimits") or {}, {}
-    for window in (limits.get("primary"), limits.get("secondary")):
-        if window:
-            minutes = window.get("windowDurationMins")
+    for limit in (limits.get("primary"), limits.get("secondary")):
+        if limit:
+            minutes = limit.get("windowDurationMins")
             key = {300: "five_hour", 10080: "week"}.get(minutes, "%s_minutes" % minutes)
-            resets = datetime.fromtimestamp(window["resetsAt"]).strftime("%b %d, %H:%M") if window.get("resetsAt") else ""
-            found[key] = {"used": round(window["usedPercent"]), "resets": resets}
+            at = datetime.fromtimestamp(limit["resetsAt"]) if limit.get("resetsAt") else None
+            found[key] = window(round(limit["usedPercent"]), at.strftime("%b %d, %H:%M") if at else "", at)
     return found or {"error": str(reply.get("error") or "no limits reported")[:160]}
 
 
 def usage():
-    """Every signed-in account, most room first. Room is what is left of its tightest window."""
+    """Every account, best to use first: what is left of the week, per day until it resets, so none goes to waste.
+
+    Room is what is left of the tightest window. An account with little room comes after the others.
+    """
     home, seen, profiles = Path.home(), set(), []
     for path in sorted(home.glob(".claude*/projects")):
         if path.resolve() not in seen:
@@ -425,23 +453,32 @@ def usage():
             found = item[0](item[1])
         except (Exception, SystemExit) as error:  # one broken account must not hide the others
             found = {"error": str(error)[:160] or type(error).__name__}
-        windows = [found[key]["used"] for key in ("five_hour", "week") if key in found]
-        return dict({"account": item[1], "room": 100 - max(windows) if windows else None}, **found)
+        left = [found[key]["left"] for key in ("five_hour", "week") if key in found]
+        return dict({"account": item[1], "room": min(left) if left else None}, **found)
+
+    def order(a):
+        week = a.get("week") or a.get("five_hour") or {"left": 0}
+        days = max(1, (week.get("hours_to_reset") or 168) / 24)
+        return a["room"] is None, (a["room"] or 0) < 20, -week["left"] / days, a["account"]
 
     with ThreadPoolExecutor(8) as pool:
-        return sorted(pool.map(check, profiles), key=lambda a: (a["room"] is None, -(a["room"] or 0), a["account"]))
+        return sorted(pool.map(check, profiles), key=order)
+
+
+def duration(hours):
+    return "-" if hours is None else "%dd %dh" % divmod(round(hours), 24) if hours >= 24 else "%.0fh" % hours
 
 
 def cmd_usage():
     accounts = usage()
     if not sys.stdout.isatty():
         return show(accounts=accounts)
-    print("%-14s %5s  %-34s %s" % ("ACCOUNT", "ROOM", "5 HOURS", "WEEK"))
+    row = "%-14s %-13s %-10s %-10s %s"
+    print(row % ("ACCOUNT", "5 HOURS LEFT", "RESETS IN", "WEEK LEFT", "RESETS IN"))
     for a in accounts:
-        cells = ["%3d%% used, resets %s" % (a[k]["used"], a[k]["resets"].split(" (")[0]) if k in a else "-"
-                 for k in ("five_hour", "week")]
-        print("%-14s %5s  %-34s %s" % (a["account"], "-" if a["room"] is None else "%d%%" % a["room"],
-                                       cells[0], a["error"].encode("ascii", "replace").decode()[:60] if "error" in a else cells[1]))
+        cells = [text for key in ("five_hour", "week") for text in
+                 (("%d%%" % a[key]["left"], duration(a[key]["hours_to_reset"])) if key in a else ("-", "-"))]
+        print(a["account"].ljust(15) + a["error"] if "error" in a else row % tuple([a["account"]] + cells))
 
 
 def run_agent(provider, profile, session, folder, prompt, timeout):
@@ -705,7 +742,7 @@ def main():
     sub = command("ask", cmd_ask, "wake a thread, or start one, with a message from stdin; prints its answer",
                   limit=False)
     sub.add_argument("thread", nargs="?")
-    sub.add_argument("--new", metavar="claude|codex|best", help="start a new thread; best picks the account with most room")
+    sub.add_argument("--new", metavar="claude|codex|best", help="start a new thread; best picks the first account in usage")
     sub.add_argument("--timeout", type=position, default=900, help="seconds to wait (default 900)")
     for name, text in (("steer", "reach a working thread after its current step; wakes it if idle"),
                        ("queue", "reach a working thread when its turn ends; wakes it if idle")):
@@ -727,7 +764,7 @@ def main():
     command("status", cmd_status, "states of sent and received messages").add_argument(
         "--as", dest="me", help="default: the calling agent's thread")
 
-    commands.add_parser("usage", help="5-hour and weekly usage of every account, most room first; spends nothing")
+    commands.add_parser("usage", help="what is left of every account's 5-hour and weekly limits, best to use first; spends nothing")
     commands.add_parser("setup", help="add the hook that steer, queue and reminders need to your apps' settings")
     commands.add_parser("hook", help="for app hooks: report unread messages for the calling thread")
 
