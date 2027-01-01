@@ -87,7 +87,7 @@ Results are JSON. Commands cover one project: the folder your chat started in, o
 `ask` runs one turn of the other chat with its own app: `codex exec resume` or `claude -p --resume`. It is a normal turn on **your existing plan or API account**, so it uses your limits.
 
 - **A chat that is mid-turn is not interrupted.** `ask` refuses. Use `steer` or `queue`.
-- **A Claude Code chat that is open somewhere is copied.** The copy knows everything the original does and answers for it, and the original is left alone. `answered_by_copy` tells you when this happened.
+- **A Claude Code chat that is open somewhere is not woken or copied.** Tapin asks `claude agents` in every profile that shares the chat's transcripts. Running a second turn beside the open app would make two writers, and a copy cannot do the original's work. Tapin leaves the message in the chat's mailbox and returns `"state": "pending"` at once, with no answer. With the hook, the chat is told on its next prompt. `status` shows `checked_at` when it reads the message and `acknowledged_at` when it marks it handled. Sending the same message again before it is read does not store it twice. If Tapin cannot tell whether the chat is open, for example with a Claude Code version that has no `claude agents`, it does the same. A closed Claude Code chat is woken as before. A chat opened in the moment between that check and the wake can still overlap. `answered_by_copy` is always `false`.
 - **A Codex chat that is open in the app may not show the exchange** until you reopen it. Avoid typing in it while it is being asked.
 - **Agents cannot set each other off endlessly.** An asked agent can ask one more, and no further. Set `TAPIN_MAX_DEPTH` to change that. There is no limit on how often you ask, unless you set `TAPIN_MAX_ASKS_PER_HOUR`.
 - **No permissions are added.** Tapin never passes a flag that skips approvals. An agent that would need your approval cannot get it during an `ask`.
@@ -112,7 +112,8 @@ Profiles signed in to the same account share its limits, so they are one row.
 | --- | --- | --- |
 | Claude Code, working | Told after its current step | Told when its turn ends, and continues |
 | Codex, working | Told after its current step | Tapin waits for the turn to end, then wakes it and prints the answer |
-| Idle | Woken, and its answer printed | Woken, and its answer printed |
+| Idle, except an open Claude Code chat | Woken, and its answer printed | Woken, and its answer printed |
+| Claude Code, idle but open | Left in its mailbox, told on its next prompt | Left in its mailbox, told on its next prompt |
 
 A chat that is told about a message reads it with one command. `status` shows when it did. A chat that is only writing text, with no tool calls, sees a `steer` when its turn ends.
 
